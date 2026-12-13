@@ -90,6 +90,7 @@
       <div class="en">GUNS IN BOXES, DEAD OUTSIDE · UNITY WEBGL</div>
       <div class="progress-wrap"><div id="progress-fill"></div></div>
       <div id="loading-text">正在初始化 Unity 原版引擎... 0%</div>
+      <a class="btn" id="retry-mode" href="?chunks=1" hidden>加载太慢？切换到分段下载</a>
     </div>
   </div>
 
@@ -129,6 +130,66 @@
       const out = new Uint8Array(len);
       for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
       return out;
+    }
+
+    const retryMode = document.querySelector("#retry-mode");
+    const useParts = new URLSearchParams(location.search).get("chunks") === "1";
+    if (useParts) {
+      retryMode.href = location.pathname;
+      retryMode.textContent = "切换回普通加载";
+    }
+    async function downloadParts() {
+      const files = [
+        ["WebGLBuild.data", 24011193, "application/octet-stream", "ccf89b47f69f88bb9e0fcffb57888f1aedfd3037c834e4dc5c1a251a100a441e"],
+        ["WebGLBuild.wasm", 16972841, "application/wasm", "bf4286849bfcef4d9b81e1ac73c839552ce0f405ba0995924e907db8ab84cc51"]
+      ];
+      const total = files.reduce((sum, f) => sum + f[1], 0);
+      let done = 0, failed = false;
+      const responses = new Map();
+      setProgress(0, "正在分段下载游戏资源…");
+      await Promise.all(files.map(async ([name, size, mime, hash]) => {
+        const url = new URL("Build/" + name, location.href).href;
+        const bytes = new Uint8Array(size);
+        let next = 0;
+        async function worker() {
+          while (!failed && next < size) {
+            const start = next;
+            next += 524288;
+            const end = Math.min(next, size) - 1;
+            for (let attempt = 0; ; attempt++) {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 90000);
+              try {
+                const r = await fetch(url, {
+                  headers: {Range: "bytes=" + start + "-" + end},
+                  signal: controller.signal, cache: "no-store"
+                });
+                if (r.status !== 206 || r.headers.get("content-range") !== "bytes " + start + "-" + end + "/" + size) {
+                  controller.abort();
+                  throw Error("网络未返回所需分段，请切换回普通加载");
+                }
+                const part = new Uint8Array(await r.arrayBuffer());
+                if (part.length !== end - start + 1) throw Error("下载不完整");
+                if (failed) return;
+                bytes.set(part, start);
+                done += part.length;
+                const pct = Math.floor(done / total * 90);
+                setProgress(pct, "正在分段下载游戏资源… " + Math.floor(done / total * 100) + "%");
+                break;
+              } catch (err) {
+                if (failed || attempt >= 2) { failed = true; throw err; }
+                await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
+              } finally { clearTimeout(timer); }
+            }
+          }
+        }
+        await Promise.all(Array.from({length: 4}, worker));
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        if (Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("") !== hash)
+          throw Error("资源校验未通过，请刷新网页");
+        responses.set(url, new Response(bytes, {headers: {"Content-Type": mime, "Content-Length": String(size)}}));
+      }));
+      return responses;
     }
 
     async function boot() {
@@ -178,7 +239,22 @@
         };
       }
 
-      setProgress(isFile ? 75 : 5, "正在启动 Unity 6 WebGL 引擎...");
+      const segmented = !isFile && useParts;
+      const nativeFetch = window.fetch;
+      if (!isFile) setTimeout(() => { retryMode.hidden = false; }, useParts ? 0 : 15000);
+      if (segmented) {
+        const files = await downloadParts();
+        window.fetch = function(input, init) {
+          const url = new URL(input.url || input, location.href).href;
+          if (files.has(url) && (init?.method || input.method || "GET") === "GET") {
+            const response = files.get(url);
+            files.delete(url);
+            return Promise.resolve(response);
+          }
+          return nativeFetch.call(window, input, init);
+        };
+      }
+      setProgress(segmented ? 90 : isFile ? 75 : 5, "正在启动 Unity 6 WebGL 引擎...");
       await loadScript(buildUrl + "/WebGLBuild.loader.js");
 
       const config = {
@@ -190,20 +266,21 @@
         companyName: isFile ? "" : "DefaultCompany",
         productName: isFile ? "" : "Guns in Boxes, Dead Outside",
         productVersion: "1.0",
-        cacheControl: isFile ? () => "no-store" : undefined,
+        cacheControl: isFile || segmented ? () => "no-store" : undefined,
         autoSyncPersistentDataPath: !isFile
       };
 
       const unityInstance = await createUnityInstance(canvas, config, (progress) => {
-        const pct = isFile ? Math.round(75 + progress * 25) : Math.round(progress * 100);
+        const pct = segmented ? Math.round(90 + progress * 10) : isFile ? Math.round(75 + progress * 25) : Math.round(progress * 100);
         setProgress(pct, "正在加载 Unity 原版引擎与 3D 场景... " + pct + "%");
-      });
+      }).finally(() => { if (segmented) window.fetch = nativeFetch; });
 
       loadingOverlay.style.display = "none";
       btnFullscreen.onclick = () => unityInstance.SetFullscreen(1);
     }
 
     boot().catch((err) => {
+      if (location.protocol === "https:") retryMode.hidden = false;
       loadingText.textContent = "加载失败: " + (err && err.message ? err.message : err);
       loadingText.style.color = "#ff6b57";
       console.error(err);
